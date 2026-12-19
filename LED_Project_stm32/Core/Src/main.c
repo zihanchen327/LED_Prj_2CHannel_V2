@@ -40,9 +40,11 @@ typedef enum
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/* 8 路 ADC 采样配置（PA0~PA7），当前启用前 5 路 R/G/B/C/W，后 3 路屏蔽 */
+/* 保留 PA0~PA7 全部采样，混光使用 T 和 Z 两路。 */
 #define ADC_CH_COUNT              8U
-#define ADC_ACTIVE_CH_COUNT       8U      /* PA0~PA4 (R/G/B/C/W) 有效，PA5~PA7 屏蔽 */
+#define ADC_ACTIVE_CH_COUNT       8U
+#define ADC_T_INDEX               5U      /* PA5：色温 */
+#define ADC_Z_INDEX               7U      /* PA7：亮度 */
 #define ADC_DMA_SAMPLES_PER_CH    16U     /* 每路缓存 16 点做滑动均值滤波 */
 #define ADC_UPDATE_PERIOD_MS      5U      /* 每 5ms 更新一次 ADC 滤波与换算 */
 
@@ -57,8 +59,10 @@ typedef enum
 #define ADC_HYSTERESIS_LSB        4U      /* 迟滞防抖阈值(ADC 码值)，消除临界跳变 */
 
 /* ANSI E1.11 标准 DMX512 发送参数 */
-#define DMX_CHANNEL_TOTAL         8U      /* 512 = 标准满帧；串口调试时可临时改为 8U */
-#define DMX_FRAME_SIZE            (1U + DMX_CHANNEL_TOTAL) /* [0]=0x00 起始码 + [1..512]通道 */
+#define DMX_CHANNEL_TOTAL         8U
+#define DMX_FRAME_SIZE            (1U + DMX_CHANNEL_TOTAL) /* 起始码 + 通道数据 */
+#define DMX_WARM_SLOT             1U      /* 暖光 */
+#define DMX_COLD_SLOT             2U      /* 冷光 */
 #define DMX_BREAK_BAUDRATE        75000U  /* 发 0x00 产生 120us 低电平 Break + 26.7us 高电平 MAB */
 #define DMX_DATA_BAUDRATE         250000U /* 标准 DMX512 数据波特率 250kbps (8N2) */
 #define DMX_REFRESH_PERIOD_MS     30U     /* 每 30ms 发送一帧（约 33Hz 刷新率） */
@@ -68,31 +72,18 @@ typedef enum
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-
+#if (DMX_WARM_SLOT < 1U) || (DMX_WARM_SLOT > DMX_CHANNEL_TOTAL) || \
+    (DMX_COLD_SLOT < 1U) || (DMX_COLD_SLOT > DMX_CHANNEL_TOTAL) || \
+    (DMX_WARM_SLOT == DMX_COLD_SLOT)
+#error "Warm and cold DMX slots must be distinct and in range"
+#endif
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-/*
- * 8 路模拟输入 -> DMX512 通道号映射表（范围 1~512）
- * 当前使用前 5 路：PA0~PA4 (R/G/B/C/W) -> DMX 通道 1~5；
- * PA5~PA7 (T/V/Z) 已屏蔽，对应 DMX 通道 6~8 固定输出 0
- */
-static const uint16_t g_adc_to_dmx_map[ADC_CH_COUNT] = {
-  1U, /* PA0 (R10Vin1) -> DMX 通道 1 */
-  2U, /* PA1 (G10Vin1) -> DMX 通道 2 */
-  3U, /* PA2 (B10Vin1) -> DMX 通道 3 */
-  4U, /* PA3 (C10Vin1) -> DMX 通道 4 */
-  5U, /* PA4 (W10Vin1) -> DMX 通道 5 */
-  6U, /* PA5 (T10Vin1) -> DMX 通道 6 */
-  7U, /* PA6 (V10Vin1) -> DMX 通道 7 */
-  8U  /* PA7 (Z10Vin1) -> DMX 通道 8 */
-};
-
-/* 可在 Keil Debug Watch 窗口直接观察这三个全局数组/计数器 */
-uint16_t g_adc_filtered[ADC_CH_COUNT];          /* 滤波后的 8 路 12位 ADC 值；后 3 路固定 0 */
-uint8_t  g_dmx_channels[ADC_CH_COUNT];          /* 换算后的 8 路 DMX 亮度值；后 3 路固定 0 */
+uint16_t g_adc_filtered[ADC_CH_COUNT];          /* 滤波后的 8 路 ADC 码值 */
+uint8_t  g_dmx_channels[ADC_CH_COUNT];          /* 归一化输入（0~255），混光结果见 g_dmx_tx_buf */
 volatile uint32_t g_dmx_frame_count = 0U;       /* 已成功发送的 DMX512 总帧数 */
 
 static uint16_t g_adc_dma_buf[ADC_DMA_SAMPLES_PER_CH][ADC_CH_COUNT];
@@ -117,7 +108,7 @@ static void DMX512_SendFrame(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 /**
-  * @brief  绑定 PA0~PA7 全部 8 个 ADC 扫描通道（仅前 5 路参与 DMX 换算），完成校准并启动 DMA 与 MAX485 发送模式
+  * @brief  绑定 PA0~PA7 全部 8 个 ADC 扫描通道，完成校准并启动 DMA 与 MAX485 发送模式
   */
 static void ADC_DMX_Init(void)
 {
@@ -226,7 +217,7 @@ static void ADC_UpdateChannels(void)
     g_dmx_channels[ch] = dmx_val;
   }
 
-  /* PA5~PA7 屏蔽：不参与滤波和换算，对应 DMX 通道固定输出 0 */
+  /* 未启用的输入清零 */
   for (ch = ADC_ACTIVE_CH_COUNT; ch < ADC_CH_COUNT; ch++)
   {
     g_adc_filtered[ch] = 0U;
@@ -235,6 +226,21 @@ static void ADC_UpdateChannels(void)
   }
 
   g_adc_filter_inited = 1U;
+}
+
+/* 满载梯形混光：色温中点两路均为 z，两侧分别按 128 和 127 步四舍五入。 */
+static void MixWarmCold(uint8_t x, uint8_t z, uint8_t *warm, uint8_t *cold)
+{
+  if (x <= 128U)
+  {
+    *warm = z;
+    *cold = (uint8_t)(((uint32_t)z * x + 64U) / 128U);
+  }
+  else
+  {
+    *warm = (uint8_t)(((uint32_t)z * (255U - x) + 63U) / 127U);
+    *cold = z;
+  }
 }
 
 /**
@@ -251,8 +257,6 @@ static void DMX512_SetBaudRate(uint32_t baudrate)
   */
 static void DMX512_SendFrame(void)
 {
-  uint32_t i;
-
   if (g_dmx_tx_state != DMX_TX_IDLE)
   {
     if ((HAL_GetTick() - g_dmx_tx_start_tick) > DMX_TX_TIMEOUT_MS)
@@ -271,18 +275,10 @@ static void DMX512_SendFrame(void)
 
   HAL_GPIO_WritePin(MCU_GPIO_EN_GPIO_Port, MCU_GPIO_EN_Pin, GPIO_PIN_SET);
 
-  /* 组装 DMX512 帧：[0]=0x00 起始码，[1..512]=各通道值 */
-  g_dmx_tx_buf[0] = 0x00U;
-  memset(&g_dmx_tx_buf[1], 0, DMX_CHANNEL_TOTAL);
-  /* 只映射前 5 路 R/G/B/C/W，后 3 路保持 memset 后的 0 */
-  for (i = 0U; i < ADC_ACTIVE_CH_COUNT; i++)
-  {
-    uint16_t dmx_ch = g_adc_to_dmx_map[i];
-    if ((dmx_ch >= 1U) && (dmx_ch <= DMX_CHANNEL_TOTAL))
-    {
-      g_dmx_tx_buf[dmx_ch] = g_dmx_channels[i];
-    }
-  }
+  /* 起始码和未使用的通道保持为 0。 */
+  memset(g_dmx_tx_buf, 0, sizeof(g_dmx_tx_buf));
+  MixWarmCold(g_dmx_channels[ADC_T_INDEX], g_dmx_channels[ADC_Z_INDEX],
+              &g_dmx_tx_buf[DMX_WARM_SLOT], &g_dmx_tx_buf[DMX_COLD_SLOT]);
 
   g_dmx_tx_state = DMX_TX_SENDING_BREAK;
   g_dmx_tx_start_tick = HAL_GetTick();
@@ -302,7 +298,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
   {
     if (g_dmx_tx_state == DMX_TX_SENDING_BREAK)
     {
-      /* Break + MAB 发送完毕，立即切回 250kbps 启动 DMA 发送 513 字节帧 */
+      /* Break + MAB 发送完毕，立即切回 250kbps 启动 DMA 发送起始码和通道数据 */
       DMX512_SetBaudRate(DMX_DATA_BAUDRATE);
       g_dmx_tx_state = DMX_TX_SENDING_DATA;
       if (HAL_UART_Transmit_DMA(&huart1, g_dmx_tx_buf, DMX_FRAME_SIZE) != HAL_OK)
@@ -390,7 +386,7 @@ int main(void)
       ADC_UpdateChannels();
     }
 
-    /* 2. 每 30ms (~33Hz) 发送一帧完整 DMX512 信号 */
+    /* 2. 每 30ms (~33Hz) 发送一帧 DMX512 信号 */
     if ((now - last_dmx_tick) >= DMX_REFRESH_PERIOD_MS)
     {
       if (g_dmx_tx_state == DMX_TX_IDLE)
