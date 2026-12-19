@@ -59,7 +59,7 @@ typedef enum
 #define ADC_HYSTERESIS_LSB        4U      /* 迟滞防抖阈值(ADC 码值)，消除临界跳变 */
 
 /* ANSI E1.11 标准 DMX512 发送参数 */
-#define DMX_CHANNEL_TOTAL         8U //临时调试改为8通道，正常512通道
+#define DMX_CHANNEL_TOTAL         512U //临时调试改为8通道，正常512通道
 #define DMX_FRAME_SIZE            (1U + DMX_CHANNEL_TOTAL) /* 起始码 + 通道数据 */
 #define DMX_COLD_SLOT             1U      /* CH1 冷光 */
 #define DMX_WARM_SLOT             2U      /* CH2 暖光 */
@@ -82,6 +82,11 @@ typedef enum
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+/* Keil Watch：0=实测，1=模拟 G，2=模拟 R，3=模拟 R 和 G。复位恢复实测。 */
+volatile uint8_t Debug_Mode = 0U;
+volatile uint8_t Debug_R = 128U;  /* 色温：0 纯暖，128 中性，255 纯冷 */
+volatile uint8_t Debug_G = 255U;  /* 亮度：0 关灯，255 满亮 */
+
 uint16_t g_adc_filtered[ADC_CH_COUNT];          /* 滤波后的 8 路 ADC 码值 */
 uint8_t  g_dmx_channels[ADC_CH_COUNT];          /* 归一化输入（0~255），混光结果见 g_dmx_tx_buf */
 volatile uint32_t g_dmx_frame_count = 0U;       /* 已成功发送的 DMX512 总帧数 */
@@ -243,6 +248,26 @@ static void MixWarmCold(uint8_t x, uint8_t z, uint8_t *warm, uint8_t *cold)
   }
 }
 
+/* 仅在组帧时替换指定输入，ADC 原始处理结果仍可在 Watch 中查看。 */
+static void DMX_BuildFrame(void)
+{
+  const uint8_t mode = Debug_Mode;
+  uint8_t x = g_dmx_channels[ADC_T_INDEX];
+  uint8_t z = g_dmx_channels[ADC_Z_INDEX];
+
+  if ((mode == 2U) || (mode == 3U))
+  {
+    x = Debug_R;
+  }
+  if ((mode == 1U) || (mode == 3U))
+  {
+    z = Debug_G;
+  }
+
+  memset(g_dmx_tx_buf, 0, sizeof(g_dmx_tx_buf));
+  MixWarmCold(x, z, &g_dmx_tx_buf[DMX_WARM_SLOT], &g_dmx_tx_buf[DMX_COLD_SLOT]);
+}
+
 /**
   * @brief  在串口空闲时无毛刺切换 USART1 波特率（用于产生标准 Break/MAB 与 250kbps 数据流）
   */
@@ -275,10 +300,7 @@ static void DMX512_SendFrame(void)
 
   HAL_GPIO_WritePin(MCU_GPIO_EN_GPIO_Port, MCU_GPIO_EN_Pin, GPIO_PIN_SET);
 
-  /* 起始码和未使用的通道保持为 0。 */
-  memset(g_dmx_tx_buf, 0, sizeof(g_dmx_tx_buf));
-  MixWarmCold(g_dmx_channels[ADC_T_INDEX], g_dmx_channels[ADC_Z_INDEX],
-              &g_dmx_tx_buf[DMX_WARM_SLOT], &g_dmx_tx_buf[DMX_COLD_SLOT]);
+  DMX_BuildFrame();
 
   g_dmx_tx_state = DMX_TX_SENDING_BREAK;
   g_dmx_tx_start_tick = HAL_GetTick();
