@@ -40,11 +40,11 @@ typedef enum
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/* 保留 PA0~PA7 全部采样，混光使用 T 和 Z 两路。 */
+/* 保留 PA0~PA7 全部采样，V2 仅使用 R（色温）和 G（亮度）混光。 */
 #define ADC_CH_COUNT              8U
 #define ADC_ACTIVE_CH_COUNT       8U
-#define ADC_T_INDEX               5U      /* PA5：色温 */
-#define ADC_Z_INDEX               7U      /* PA7：亮度 */
+#define ADC_T_INDEX               0U      /* R 端子，PA0：色温 */
+#define ADC_Z_INDEX               1U      /* G 端子，PA1：亮度 */
 #define ADC_DMA_SAMPLES_PER_CH    16U     /* 每路缓存 16 点做滑动均值滤波 */
 #define ADC_UPDATE_PERIOD_MS      5U      /* 每 5ms 更新一次 ADC 滤波与换算 */
 
@@ -59,10 +59,10 @@ typedef enum
 #define ADC_HYSTERESIS_LSB        4U      /* 迟滞防抖阈值(ADC 码值)，消除临界跳变 */
 
 /* ANSI E1.11 标准 DMX512 发送参数 */
-#define DMX_CHANNEL_TOTAL         8U
+#define DMX_CHANNEL_TOTAL         8U //临时调试改为8通道，正常512通道
 #define DMX_FRAME_SIZE            (1U + DMX_CHANNEL_TOTAL) /* 起始码 + 通道数据 */
-#define DMX_WARM_SLOT             1U      /* 暖光 */
-#define DMX_COLD_SLOT             2U      /* 冷光 */
+#define DMX_COLD_SLOT             1U      /* CH1 冷光 */
+#define DMX_WARM_SLOT             2U      /* CH2 暖光 */
 #define DMX_BREAK_BAUDRATE        75000U  /* 发 0x00 产生 120us 低电平 Break + 26.7us 高电平 MAB */
 #define DMX_DATA_BAUDRATE         250000U /* 标准 DMX512 数据波特率 250kbps (8N2) */
 #define DMX_REFRESH_PERIOD_MS     30U     /* 每 30ms 发送一帧（约 33Hz 刷新率） */
@@ -159,7 +159,6 @@ static void ADC_DMX_Init(void)
   */
 static void ADC_UpdateChannels(void)
 {
-  const volatile uint16_t (*dma_buf)[ADC_CH_COUNT] = g_adc_dma_buf;
   uint32_t ch;
   uint32_t s;
 
@@ -174,7 +173,8 @@ static void ADC_UpdateChannels(void)
 
     for (s = 0U; s < ADC_DMA_SAMPLES_PER_CH; s++)
     {
-      sum += dma_buf[s][ch];
+      const volatile uint16_t *sample = g_adc_dma_buf[s];
+      sum += sample[ch];
     }
     avg = (uint16_t)(sum / ADC_DMA_SAMPLES_PER_CH);
 
